@@ -1,0 +1,71 @@
+ame: Build APK from ZIP
+
+on:
+  push:
+    paths: ['*.zip', '.github/workflows/build-apk.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Unzip project on the GitHub server
+        run: |
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -ne 1 ]; then
+            echo "::error::Keep exactly one .zip in the repository root (found ${#zips[@]})."
+            exit 1
+          fi
+          unzip -q "${zips[0]}" -d "$RUNNER_TEMP/src"
+          settings=$(find "$RUNNER_TEMP/src" -name settings.gradle.kts -print -quit)
+          if [ -z "$settings" ]; then
+            echo "::error::No settings.gradle.kts found inside the zip."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$settings")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Reuse the same signing key between builds
+        uses: actions/cache@v5
+        with:
+          path: ~/keys/debug.keystore
+          key: debug-keystore-v1
+
+      - name: Prepare signing key
+        run: |
+          mkdir -p ~/keys
+          if [ ! -f ~/keys/debug.keystore ]; then
+            keytool -genkeypair -keystore ~/keys/debug.keystore -storepass android \
+              -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          cp ~/keys/debug.keystore "$PROJECT_DIR/debug.keystore"
+          echo "### Add this SHA-1 to Firebase for Google Sign-In" >> "$GITHUB_STEP_SUMMARY"
+          keytool -list -v -keystore ~/keys/debug.keystore -storepass android \
+            | grep -E 'SHA1|SHA256' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build APK
+        run: gradle -p "$PROJECT_DIR" :app:assembleDebug --stacktrace
+
+      - name: Publish APK as a direct download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" xmarkets.apk
+          gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}" xmarkets.apk \
+            --title "XMARKETS build ${{ github.run_number }}" \
+            --notes "Debug APK built from the uploaded zip."
